@@ -39,10 +39,8 @@ public class Reader extends Transaction {
 	ArrayList<UncommittedReads> un_commited = new ArrayList<UncommittedReads>();
 	ArrayList<NonRepeatableReads> non_repeatable = new ArrayList<NonRepeatableReads>();
 	
-	final LockingTable table;
-	
 	public Reader(LockingTable t){
-		this.table = t;
+		super(t);
 		this.repeatbale_read_checking = new double[table.numTuples];
 	}
 	
@@ -51,37 +49,65 @@ public class Reader extends Transaction {
 		start = System.currentTimeMillis();
 		last_stop = start;
 		while(table.tasksFinished.get()!=LockingTable.numTasks) {// runs until last Writer task is done. Objective is to execute as many loops as possible.
-			if(table.isolationLevel == LockingTable.USE_TABLE_LOCKS) {
-				// (1) Exclusively lock the table
-				table.getTableLock();
-				//(2) Do the work
-				read();
-				table.releaseTableLock();
-			}else if(table.isolationLevel == LockingTable.REPEATABLE_READ) {
-				read_repeatable();
-			}else if(table.isolationLevel == LockingTable.READ_COMMITED) {
-				read_commited();
-			}else if(table.isolationLevel == LockingTable.READ_UN_COMMITED) {
-				read();// We do not need locks here.
-			}else{
-				System.err.println("ISOLATION_LEVEL="+table.isolationLevel+" currently not supported.");
+			if(!execute()) {
 				return;
 			}
 			stop = System.currentTimeMillis();
 			
 			// Print statistics
-			System.out.println("Reader finished query "+(numExecutions++)+" needed "+(stop-last_stop)+ " avg run time is "+(stop-start)/(long)numExecutions);
+			numExecutions++;
+			if(LockingTable.verbose) System.out.println("Reader finished query "+(numExecutions-1)+" needed "+(stop-last_stop)+ " avg run time is "+(stop-start)/(long)numExecutions);
+			last_stop = stop;
 			if(!un_commited.isEmpty()) {
 				if(table.isolationLevel <= LockingTable.READ_UN_COMMITED)
-					System.out.println("Found un_commited data "+this.un_commited.size()+ " [OK for this level]");
+					{ if(LockingTable.verbose) System.out.println("Found un_commited data "+this.un_commited.size()+ " [OK for this level]"); }
 				else
 					System.err.println("Found un_commited data "+this.un_commited.size());
 			}
 			if(!non_repeatable.isEmpty()) {
 				if(table.isolationLevel < LockingTable.REPEATABLE_READ)
-					System.out.println("Found non_repeatable reads "+this.non_repeatable.size()+ " [OK for this level]");
+					{ if(LockingTable.verbose) System.out.println("Found non_repeatable reads "+this.non_repeatable.size()+ " [OK for this level]"); }
 				else
 					System.err.println("Found non_repeatable reads "+this.non_repeatable.size());
+			}
+		}
+	}
+	
+	/**
+	 * One execution of the reading transaction. If it is aborted (deadlock prevention / resolution), it is rolled back and started again.
+	 * @return false if the reader should stop
+	 */
+	private boolean execute() {
+		boolean restart = false;
+		while(true) {
+			beginAttempt(restart);
+			try {
+				if(table.isolationLevel == LockingTable.USE_TABLE_LOCKS) {
+					// (1) Exclusively lock the table
+					table.getTableLock();
+					//(2) Do the work
+					read();
+					table.releaseTableLock();
+				}else if(table.isolationLevel == LockingTable.REPEATABLE_READ) {
+					read_repeatable();
+				}else if(table.isolationLevel == LockingTable.READ_COMMITED) {
+					read_commited();
+				}else if(table.isolationLevel == LockingTable.READ_UN_COMMITED) {
+					read();// We do not need locks here.
+				}else{
+					System.err.println("ISOLATION_LEVEL="+table.isolationLevel+" currently not supported.");
+					return false;
+				}
+				endAttempt();
+				return true;
+			}catch(TransactionAbortedException e) {
+				table.readerAborts.incrementAndGet();
+				rollback();
+				abortedAndRolledBack();
+				if(table.tasksFinished.get()==LockingTable.numTasks) {
+					return false;	// all writers are done meanwhile, there is nothing to read concurrently anymore
+				}
+				restart = true;
 			}
 		}
 	}
@@ -91,14 +117,14 @@ public class Reader extends Transaction {
 		for(int tid=0;tid<table.numTuples;tid++) {
 			table.getReadLock(tid, this);
 			check_query_1(tid);
-			table.releaseReadLock(tid);
+			table.releaseReadLock(tid, this);
 		}
 		
 		//second full-table scan
 		for(int tid=0;tid<table.numTuples;tid++) {
 			table.getReadLock(tid, this);
 			check_query_2(tid);
-			table.releaseReadLock(tid);
+			table.releaseReadLock(tid, this);
 		}
 	}
 
@@ -112,7 +138,7 @@ public class Reader extends Transaction {
 		//second full-table scan
 		for(int tid=0;tid<table.numTuples;tid++) {
 			check_query_2(tid);
-			table.releaseReadLock(tid);
+			table.releaseReadLock(tid, this);
 		}
 	}
 
@@ -196,9 +222,7 @@ public class Reader extends Transaction {
 		if(!myWriteLocks.isEmpty()) {
 			System.err.println("rollback(): Readers should not holds write locks");
 		}
-		for(int tid_locked : myReadLocks) {
-			this.table.releaseReadLock(tid_locked);
-		}
+		releaseAllReadLocks();
 		return true;
 	}
 }
